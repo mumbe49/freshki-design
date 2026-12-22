@@ -1,0 +1,8 @@
+{
+  "name": "freshki-design",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": "22.x" },
+  "dependencies": { "@anthropic-ai/sdk": "1.24.0" }
+}
