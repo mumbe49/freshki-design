@@ -294,38 +294,66 @@ const COMPTE = {
     const sel = randomBytes(16).toString('hex'), secours = hasard(12), gen = randomBytes(8).toString('hex');
     let invit = '';
     for (let i = 0; i < 5 && !invit; i++) { const t = hasard(6); if ((await redis([['SET', 'fd:p:' + t, num, 'NX']]))[0]) invit = t; }
-    // Le code d'abonnement de ce ait historique(code), recent = passe.findLast(p => p.offre === q.offre && ['CREATED', 'PENDING'].includes(p.statut) && Date.now() - p.date < 90000);
-  if (recent && dernierNumero.get(code) === numero) return [{ trans: recent.trans, deja: true }, 200];
-  if (dernierNumero.size > 5000) dernierNumero.clear();
-  dernierNumero.set(code, numero);
-  const ref = `fd-${offre.lettre}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10).padEnd(6, '0')}`;
-  const commande = { amount: offre.prix, userId: code, externalId: ref, message: `Freshki Design, abonnement ${q.offre}` };
-  let r;
-  try { r = await fapshi('/direct-pay', { ...commande, phone: numero }); }
-  catch (e) { // réponse perdue : on cherche la transaction au lieu d'en créer une autre
-    const t = (await historique(code)).find(p => p.ref === ref);
-    if (t) return [{ trans: t.trans }, 200];
-    throw e;
+    // Le code d'abonnement de ce téléphone peut déjà appartenir à un autre compte.
+    let c = code;
+    if (c) { const [pris] = await redis([['GET', 'fd:k:' + c]]); if (pris && pris !== num) c = ''; }
+    if (!c) c = 'FD-' + hasard(16).match(/.{4}/g).join('-');
+    const champs = { sel, passe: await chiffrer(q.passe, sel), secours: await chiffrer(secours, sel), gen, nom: String(q.nom || '').trim().slice(0, 60), code: c, invit, parrain, cree: new Date().toISOString() };
+    const [neuf] = await redis([['EVAL', LUA_CREER, 1, cleC(num), ...Object.entries(champs).flat()]]);
+    if (!neuf) { if (invit) await redis([['DEL', 'fd:p:' + invit]]); return [{ erreur: 'existe' }, 409]; }
+    await redis([['SET', 'fd:k:' + c, num]]);
+    return [{ jeton: await ouvrirSession(num, gen), secours: secours.match(/.{4}/g).join('-'), ...profil(num, champs) }, 200];
+  },
+  async connecter(q, code, ip) {
+    const num = numeroDe(q.numero);
+    if (!/^6\d{8}$/.test(num)) return [{ erreur: 'numero' }, 400];
+    if (await trop(num, ip)) return [{ erreur: 'trop' }, 429];
+    let c = liste((await redis([['HGETALL', cleC(num)]]))[0]);
+    const essai = await chiffrer(String(q.passe || '').slice(0, 100), c.sel || 'x');
+    if (!c.passe || !egal(essai, c.passe)) return [{ erreur: 'identifiants' }, 401];
+    c = await rattacher(num, c, code).catch(e => { console.error('Rattacher :', e.message); return c; });
+    return [{ jeton: await ouvrirSession(num, c.gen), ...profil(num, c) }, 200];
+  },
+  async oublie(q, code, ip) {
+    const num = numeroDe(q.numero);
+    if (!/^6\d{8}$/.test(num)) return [{ erreur: 'numero' }, 400];
+    if (!passeOk(q.passe)) return [{ erreur: 'passe' }, 400];
+    if (await trop(num, ip)) return [{ erreur: 'trop' }, 429];
+    const c = liste((await redis([['HGETALL', cleC(num)]]))[0]);
+    const essai = await chiffrer(secoursDe(q.secours).slice(0, 40), c.sel || 'x');
+    if (!c.secours || !egal(essai, c.secours)) return [{ erreur: 'secours' }, 401];
+    const secours = hasard(12), gen = randomBytes(8).toString('hex'); // les autres téléphones sont déconnectés
+    await redis([['HSET', cleC(num), 'passe', await chiffrer(q.passe, c.sel), 'secours', await chiffrer(secours, c.sel), 'gen', gen]]);
+    return [{ jeton: await ouvrirSession(num, gen), secours: secours.match(/.{4}/g).join('-'), ...profil(num, c) }, 200];
+  },
+  async sync(q) {
+    const s = await session(q);
+    if (!s) return [{ erreur: 'session' }, 401];
+    const l = [];
+    for (const x of Array.isArray(q.l) ? q.l.slice(0, 200) : []) {
+      if (!Array.isArray(x) || !/^[com]:[A-Za-z0-9]{1,30}$/.test(x[0]) || !(x[1] >= 0)) return [{ erreur: 'demande' }, 400];
+      const v = x[2] == null ? false : String(x[2]);
+      if (v && v.length > 16000) return [{ erreur: 'demande' }, 400];
+      l.push([x[0], Math.min(Math.round(x[1]), Date.now() + 60000), v]);
+    }
+    if (typeof q.nom === 'string' && q.nom.trim().slice(0, 60) !== (s.compte.nom || '')) { s.compte.nom = q.nom.trim().slice(0, 60); await redis([['HSET', cleC(s.num), 'nom', s.compte.nom]]); }
+    const [r, bonus] = await redis([['EVAL', LUA_SYNC, 2, cleD(s.num), cleC(s.num), String(Math.max(0, Math.round(+q.depuis || 0))), '6000', JSON.stringify(l)], ['HLEN', cleBonus(s.compte.code)]]);
+    const d = JSON.parse(r);
+    return [{ rev: d.rev, plein: d.plein, l: Array.isArray(d.l) ? d.l : [], filleuls: bonus || 0, ...profil(s.num, s.compte) }, 200];
+  },
+  async sortir(q) {
+    if (await session(q)) await redis([['DEL', 'fd:s:' + empreinte(q.jeton)]]);
+    return [{ ok: true }, 200];
+  },
+  async supprimer(q, code, ip) {
+    const s = await session(q);
+    if (!s) return [{ erreur: 'session' }, 401];
+    if (await trop(s.num, ip)) return [{ erreur: 'trop' }, 429];
+    if (!egal(await chiffrer(String(q.passe || '').slice(0, 100), s.compte.sel), s.compte.passe)) return [{ erreur: 'identifiants' }, 401];
+    await redis([['DEL', cleC(s.num), cleD(s.num), 'fd:k:' + s.compte.code, 'fd:p:' + s.compte.invit, 'fd:s:' + empreinte(q.jeton)]]);
+    return [{ ok: true }, 200];
   }
-  if (r.statut === 200 && r.d?.transId) return [{ trans: r.d.transId }, 200];
-  console.error('Paiement direct :', r.statut, r.message);
-  if (r.statut === 403 || /direct.?pay|not (enabled|activated|allowed)/i.test(r.message)) { // paiement direct pas encore activé par Fapshi
-    const l = await fapshi('/initiate-pay', commande);
-    if (l.statut === 200 && l.d?.transId && /^https:\/\//.test(l.d.link || '')) return [{ trans: l.d.transId, lien: l.d.link }, 200];
-    console.error('Lien de paiement :', l.statut, l.message);
-    return [{ erreur: 'paiement' }, 502];
-  }
-  return [{ erreur: /phone|number|numéro/i.test(r.message) ? 'numero' : 'paiement' }, 502];
-}
-async function suivre(q, code) {
-  if (!/^[\w-]{4,60}$/.test(q.trans || '')) return [{ erreur: 'demande' }, 400];
-  const r = await fapshi('/payment-status/' + q.trans);
-  if (r.statut === 429) return [{ etat: 'attente' }, 200];
-  if (r.statut !== 200 || !r.d) throw new Error('Fapshi suivi ' + r.statut + ' ' + r.message);
-  if (r.d.userId !== code) return [{ erreur: 'demande' }, 400];
-  if (r.d.status === 'SUCCESSFUL') { const a = await abonnement(code, true); return [a?.actif ? { etat: 'reussi', ...a } : { etat: 'attente' }, 200]; }
-  return [{ etat: ['FAILED', 'EXPIRED'].includes(r.d.status) ? 'echec' : 'attente' }, 200];
-}
+};
 
 const ENTETES = { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET, POST, OPTIONS', 'access-control-allow-headers': 'content-type', 'cache-control': 'no-store' };
 const repondre = (corps, status = 200) => Response.json(corps, { status, headers: ENTETES });
@@ -335,7 +363,8 @@ async function traiter(req) {
   if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: ENTETES });
   if (req.method === 'GET') return repondre({
     service: 'Freshki Design', cle_installee: cle, compteur_durable: Boolean(REDIS && JETON),
-    paiement: { ouvert: OUVERT, test: TEST, essais: ESSAIS, par_mois: PAR_MOIS, contact: CONTACT, mensuel: OFFRES.mensuel.prix, annuel: OFFRES.annuel.prix }
+    comptes: BASE, app: LIEN_APP,
+    paiement: { ouvert: OUVERT, test: TEST, essais: ESSAIS, par_mois: PHOTOS.atelier * 30, jour_atelier: PHOTOS.atelier, jour_pro: PHOTOS.pro, bonus: BONUS, contact: CONTACT, ...Object.fromEntries(Object.keys(OFFRES).map(k => [k, OFFRES[k].prix])) }
   });
   if (req.method !== 'POST') return repondre({ erreur: 'methode' }, 405);
 
@@ -343,6 +372,13 @@ async function traiter(req) {
   try { q = await req.json(); } catch { return repondre({ erreur: 'demande' }, 400); }
   const id = String(q?.telephone || '').slice(0, 40), code = String(q?.code || '');
   if (!/^[a-z0-9]{8,40}$/.test(id) || (code && !/^FD(-[A-Z2-9]{4}){4}$/.test(code))) return repondre({ erreur: code ? 'code' : 'demande' }, 400);
+
+  if (Object.hasOwn(COMPTE, String(q.action))) {
+    if (!BASE) return repondre({ erreur: 'compte_ferme' }, 503);
+    const ip = String(req.headers.get('x-real-ip') || req.headers.get('x-forwarded-for') || id).split(',')[0].trim().slice(0, 60);
+    try { return repondre(...await COMPTE[q.action](q, code, ip)); }
+    catch (e) { console.error('Compte :', e.message); return repondre({ erreur: 'service' }, 502); }
+  }
 
   let abonne = null;
   if (q.action || (OUVERT && code)) {
@@ -362,11 +398,10 @@ async function traiter(req) {
   if (!cle) return repondre({ erreur: 'cle' }, 503);
   const image = String(q?.image || '').replace(/^data:image\/jpeg;base64,/, '');
   if (!/^\/9j\/[A-Za-z0-9+/]+=*$/.test(image) || image.length > 2000000) return repondre({ erreur: 'image' }, 400);
-  const date = new Date().toISOString();
-  const place = abonne ? await reserver(`fd:mois:${code}:${date.slice(0, 7)}`, PAR_MOIS, 40)
+  const place = abonne ? await reserver(`fd:abo:${code}:${jourLocal()}`, PHOTOS[abonne.formule], 2)
     : OUVERT ? await reserver('fd:essai:' + id, ESSAIS, 730)
-    : await reserver(`fd:jour:${id}:${date.slice(0, 10)}`, PAR_JOUR, 2);
-  if (place.refus) return repondre({ erreur: place.refus === 'quota' && OUVERT ? (abonne ? 'mois' : 'essai') : place.refus }, 429);
+    : await reserver(`fd:jour:${id}:${jourLocal()}`, PAR_JOUR, 2);
+  if (place.refus) return repondre({ erreur: place.refus === 'quota' && OUVERT && !abonne ? 'essai' : place.refus }, 429);
 
   try {
     const client = new Anthropic({ timeout: 90000, maxRetries: 1 });
